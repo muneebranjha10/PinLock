@@ -1,0 +1,2 @@
+# PinLock — Phase 1
+Samsung PIN keypad appearance prototype. Native authentication, click handlers, emergency and lockout controls are preserved. No credential logging. Reference frame 829×1856; circle 156 px, horizontal pitch 207 px, vertical pitch 200.5 px. Phase 1 targets static geometry only; glass refraction and custom motion are later phases. The preview is not an authentication screen. Native layout support and visual parity require on-device testing.
