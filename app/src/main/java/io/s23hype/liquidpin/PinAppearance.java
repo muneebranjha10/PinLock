@@ -5,11 +5,11 @@ import android.content.res.Configuration;
 import android.graphics.*;
 import android.graphics.drawable.Drawable;
 import android.view.MotionEvent;
+import android.os.SystemClock;
+import android.view.animation.PathInterpolator;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
-import android.view.animation.DecelerateInterpolator;
-import android.view.animation.OvershootInterpolator;
 import java.lang.ref.WeakReference;
 import java.util.WeakHashMap;
 import de.robv.android.xposed.IXposedHookLoadPackage;
@@ -60,16 +60,41 @@ public final class PinAppearance implements IXposedHookLoadPackage {
     @Override protected void afterHookedMethod(MethodHookParam a){
      try {
       View k=(View)a.thisObject;
+      if(!(k instanceof ViewGroup)||!KEY.equals(k.getClass().getName())||!(a.args[0] instanceof MotionEvent))return;
       State s=states.get(k);
-      if(s==null||!k.isEnabled()||!(a.args[0] instanceof MotionEvent))return;
+      if(s==null||k.getBackground()!=s.skin){safe((ViewGroup)k);s=states.get(k);}
+      if(s==null)return;
       int action=((MotionEvent)a.args[0]).getActionMasked();
-      if(action==MotionEvent.ACTION_DOWN)s.skin.animatePress(true);
-      else if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL||action==MotionEvent.ACTION_OUTSIDE)s.skin.animatePress(false);
+      if(action==MotionEvent.ACTION_DOWN&&k.isEnabled())s.skin.touch(true);
+      else if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL||action==MotionEvent.ACTION_OUTSIDE)s.skin.touch(false);
      }catch(Throwable ignored){}
     }
    });
-   XposedBridge.log("PinLock 0.5: layout="+layout+" native press hook installed");
-  }catch(Throwable e){XposedBridge.log("PinLock 0.5: setup failed "+e.getClass().getSimpleName());}
+   XposedBridge.log("PinLock 0.6: layout="+layout+" native press hook installed");
+   try {
+    Class<?> pin=XposedHelpers.findClass("com.android.keyguard.KeyguardPINView",p.classLoader);
+    int count=XposedBridge.hookAllMethods(pin,"startAppearAnimation",new XC_MethodHook(){
+     @Override protected void afterHookedMethod(MethodHookParam a){
+      if(a.thisObject instanceof ViewGroup&&ROOT.equals(a.thisObject.getClass().getName())){
+       ViewGroup v=(ViewGroup)a.thisObject;v.post(()->startEntrance(v));
+      }
+     }
+    }).size();
+    XposedBridge.log("PinLock 0.6: native entrance hooks="+count);
+   }catch(Throwable ignored){XposedBridge.log("PinLock 0.6: native entrance signal unavailable; visibility fallback enabled");}
+  }catch(Throwable e){XposedBridge.log("PinLock 0.6: setup failed "+e.getClass().getSimpleName());}
+ }
+ private static void startEntrance(ViewGroup parent){
+  try {
+   for(int i=0;i<parent.getChildCount();i++){
+    View child=parent.getChildAt(i);
+    if(!(child instanceof ViewGroup))continue;
+    if(KEY.equals(child.getClass().getName())){
+     ViewGroup key=(ViewGroup)child;safe(key);State state=states.get(key);
+     if(state!=null){state.shown=true;state.skin.animateEntrance();}
+    }else startEntrance((ViewGroup)child);
+   }
+  }catch(Throwable ignored){}
  }
  private static View root(View v){
   while(v!=null){
@@ -82,7 +107,7 @@ public final class PinAppearance implements IXposedHookLoadPackage {
   return c.orientation==Configuration.ORIENTATION_PORTRAIT&&c.screenWidthDp<600&&c.fontScale<=1.2f;
  }
  private static void safe(ViewGroup k){
-  try{apply(k);}catch(Throwable e){try{restore(k);}catch(Throwable ignored){}if(!failed){failed=true;XposedBridge.log("PinLock 0.5: visual fallback "+e.getClass().getSimpleName());}}
+  try{apply(k);}catch(Throwable e){try{restore(k);}catch(Throwable ignored){}if(!failed){failed=true;XposedBridge.log("PinLock 0.6: visual fallback "+e.getClass().getSimpleName());}}
  }
  private static void restore(ViewGroup k){
   State s=states.remove(k);if(s==null)return;
@@ -107,10 +132,15 @@ public final class PinAppearance implements IXposedHookLoadPackage {
    s.listener=()->{
     View v=ref.get();
     if(v==null)return true;
-    boolean now=v.isShown()&&v.getWindowVisibility()==View.VISIBLE&&v.getAlpha()>.01f;
-    if(now&&!state.shown)state.skin.animateEntrance();
-    else if(!now&&state.shown)state.skin.stop();
-    state.shown=now;
+    try{
+     View pin=root(v);
+     if(pin==null||!supported(pin)){restore((ViewGroup)v);return true;}
+     boolean now=v.isShown()&&v.getWindowVisibility()==View.VISIBLE&&v.getAlpha()>.01f;
+     if(now&&v.getBackground()!=state.skin)safe((ViewGroup)v);
+     if(now&&!state.shown)state.skin.animateEntrance();
+     else if(!now&&state.shown)state.skin.stop();
+     state.shown=now;
+    }catch(Throwable ignored){}
     return true;
    };
    k.getViewTreeObserver().addOnPreDrawListener(s.listener);
@@ -125,15 +155,17 @@ public final class PinAppearance implements IXposedHookLoadPackage {
   // Restrict expansion to the native hit target. Never move or resize a digit.
   float d=Math.min(Math.min(k.getWidth(),k.getHeight())*.82f,r.getWidth()*Geometry.DIAMETER);
   s.skin.setDiameter(d);
-  if(!reported){reported=true;XposedBridge.log("PinLock 0.5: cosmetic glass attached; native labels untouched");}
+  if(!reported){reported=true;XposedBridge.log("PinLock 0.6: cosmetic glass attached; native labels untouched");}
  }
  private static final class GlassCircle extends Drawable {
   final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
   final Rect padding=new Rect();
   float diameter,press,entrance=1f;
   int alpha=255;
-  boolean pressed;
+  boolean pressed,touchActive;
+  long lastDown,lastEntrance;
   ValueAnimator pressAnimator,entranceAnimator;
+  final Runnable release=()->animatePress(false);
   GlassCircle(int l,int t,int r,int b){padding.set(l,t,r,b);}
   void setDiameter(float d){if(Math.abs(diameter-d)>.1f){diameter=d;invalidateSelf();}}
   @Override public boolean getPadding(Rect p){p.set(padding);return padding.left!=0||padding.top!=0||padding.right!=0||padding.bottom!=0;}
@@ -142,34 +174,52 @@ public final class PinAppearance implements IXposedHookLoadPackage {
    // Accessibility and keyboard input can also drive the native pressed state.
    boolean down=false,enabled=false;
    for(int x:state){if(x==android.R.attr.state_pressed)down=true;if(x==android.R.attr.state_enabled)enabled=true;}
+   if(touchActive)return false;
    if(down&&enabled){animatePress(true);return true;}
-   // Direct native touch UP/CANCEL handles release, including Samsung recoil.
    if(pressed){animatePress(false);return true;}
    return false;
+  }
+  void touch(boolean down){
+   unscheduleSelf(release);
+   if(down){
+    touchActive=true;
+    lastDown=SystemClock.uptimeMillis();
+    animatePress(true);
+   }else{
+    // Short taps must show the highlight instead of being immediately cancelled.
+    long when=Math.max(SystemClock.uptimeMillis(),lastDown+82);
+    if(when>SystemClock.uptimeMillis())scheduleSelf(release,when);
+    else animatePress(false);
+    touchActive=false;
+   }
   }
   void animatePress(boolean down){
    if(down==pressed)return;
    pressed=down;
    if(pressAnimator!=null)pressAnimator.cancel();
    pressAnimator=ValueAnimator.ofFloat(press,down?1f:0f);
-   pressAnimator.setDuration(down?110:330);
-   pressAnimator.setInterpolator(down?new DecelerateInterpolator():new OvershootInterpolator(1.2f));
+   pressAnimator.setDuration(down?85:230);
+   pressAnimator.setInterpolator(down?new PathInterpolator(.18f,.75f,.22f,1f):new PathInterpolator(.18f,.7f,.26f,1f));
    pressAnimator.addUpdateListener(a->{press=(Float)a.getAnimatedValue();invalidateSelf();});
    pressAnimator.start();
   }
   void animateEntrance(){
+   long now=SystemClock.uptimeMillis();
+   if(lastEntrance>0&&now-lastEntrance<280)return;
+   lastEntrance=now;
    if(entranceAnimator!=null)entranceAnimator.cancel();
-   entrance=.72f;
-   entranceAnimator=ValueAnimator.ofFloat(.72f,1f);
-   entranceAnimator.setDuration(360);
-   entranceAnimator.setInterpolator(new OvershootInterpolator(.7f));
+   entrance=0f;
+   entranceAnimator=ValueAnimator.ofFloat(0f,1f);
+   entranceAnimator.setDuration(235);
+   entranceAnimator.setInterpolator(new PathInterpolator(.17f,.82f,.25f,1f));
    entranceAnimator.addUpdateListener(a->{entrance=(Float)a.getAnimatedValue();invalidateSelf();});
    entranceAnimator.start();
   }
   void stop(){
    if(pressAnimator!=null){pressAnimator.cancel();pressAnimator=null;}
    if(entranceAnimator!=null){entranceAnimator.cancel();entranceAnimator=null;}
-   press=0;pressed=false;entrance=1;invalidateSelf();
+   unscheduleSelf(release);
+   press=0;pressed=false;touchActive=false;entrance=1;lastEntrance=0;invalidateSelf();
   }
   @Override public void jumpToCurrentState(){
    // Samsung may call this during touch feedback. Keep the current press
@@ -177,13 +227,14 @@ public final class PinAppearance implements IXposedHookLoadPackage {
   }
   @Override public void draw(Canvas c){
    Rect b=getBounds();
-   float cx=b.exactCenterX(),cy=b.exactCenterY();
-   float radius=Math.min(diameter*.5f*(1+.19f*press)*entrance,Math.min(b.width(),b.height())*.495f);
+   float progress=Math.max(0,Math.min(1,entrance));
+   float cx=b.exactCenterX(),cy=b.exactCenterY()+(1-progress)*b.height()*.09f;
+   float radius=Math.min(diameter*.5f*(1+.19f*press)*(.92f+.08f*progress),Math.min(b.width(),b.height())*.495f);
    if(radius<=0)return;
-   float glow=Math.max(0,Math.min(1,press)),a=alpha/255f;
+   float glow=Math.max(0,Math.min(1,press)),a=alpha/255f*progress;
    paint.setStyle(Paint.Style.FILL);
-   int top=Color.argb((int)((47+glow*95)*a),255,255,255);
-   int bottom=Color.argb((int)((22+glow*75)*a),255,255,255);
+   int top=Color.argb((int)((47+glow*175)*a),255,255,255);
+   int bottom=Color.argb((int)((22+glow*155)*a),255,255,255);
    paint.setColor(Color.WHITE);
    paint.setShader(new LinearGradient(cx-radius,cy-radius,cx+radius,cy+radius,top,bottom,Shader.TileMode.CLAMP));
    c.drawCircle(cx,cy,radius,paint);
