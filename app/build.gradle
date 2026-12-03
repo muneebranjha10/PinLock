@@ -6,8 +6,8 @@ android {
   applicationId 'io.s23hype.liquidpin'
   minSdk 31
   targetSdk 32
-  versionCode 5
-  versionName '0.5-motion'
+  versionCode 6
+  versionName '0.6-animation-first'
  }
  compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
 }
